@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import yt_dlp
 
-app = FastAPI(title="MediaVault API")
+app = FastAPI(title="Grabit API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,8 +29,8 @@ app.add_middleware(
 
 class MediaRequest(BaseModel):
     url: str
-    format_type: str = "best"
-    quality: Optional[str] = "best"
+    format_type: str = "auto"        # "auto" | "audio"
+    quality: Optional[str] = "best"  # "best", "1080p", "720p", "mp3-320", "m4a"
 
 
 def detect_platform(url: str) -> str:
@@ -52,20 +52,9 @@ def detect_platform(url: str) -> str:
 
 def apply_platform_opts(ydl_opts: dict, platform: str) -> dict:
     opts = dict(ydl_opts)
-    if platform == "YouTube":
-        opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["tv_embedded", "android", "web_safari"]
-            }
-        }
-        opts["remote_components"] = ["ejs:github"]
-        opts["http_headers"] = {
-            "User-Agent": (
-                "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/128.0.0.0 Mobile Safari/537.36"
-            )
-        }
+    proxy_url = os.getenv("YT_PROXY_URL", "").strip()
+    if platform == "YouTube" and proxy_url:
+        opts["proxy"] = proxy_url
     return opts
 
 
@@ -119,15 +108,17 @@ def scrape_telegram_post(url: str) -> dict:
     if not items:
         raise HTTPException(status_code=404, detail="No public media found in this Telegram post.")
 
+    has_video = any(i["type"] == "video" for i in items)
     return {
         "platform": "Telegram",
+        "media_type": "mixed" if len(items) > 1 else items[0]["type"],
+        "has_video": has_video,
         "title": title,
         "thumbnail": items[0]["url"],
         "duration": None,
-        "is_telegram": True,
         "items": items,
-        "video_options": [],
-        "audio_options": [],
+        "video_options": [{"value": "best", "label": "Best Available (MP4)"}] if has_video else [],
+        "audio_options": [{"value": "mp3-320", "label": "Audio MP3 (320 kbps)"}] if has_video else [],
     }
 
 
@@ -149,10 +140,7 @@ def extract_quality_options(info: dict) -> tuple[List[dict], List[dict]]:
     video_options = [{"value": "best", "label": "Best Available HD (MP4)"}]
     for h in available_heights:
         tag = "4K" if h >= 2160 else ("2K" if h >= 1440 else ("Full HD" if h == 1080 else ("HD" if h == 720 else "SD")))
-        video_options.append({
-            "value": f"{h}p",
-            "label": f"{h}p ({tag} MP4)",
-        })
+        video_options.append({"value": f"{h}p", "label": f"{h}p ({tag} MP4)"})
 
     audio_options = [
         {"value": "mp3-320", "label": "Audio MP3 • High (320 kbps)"},
@@ -162,9 +150,18 @@ def extract_quality_options(info: dict) -> tuple[List[dict], List[dict]]:
     return video_options, audio_options
 
 
+def run_gallery_dl(url: str, dest_dir: str) -> List[str]:
+    subprocess.run(
+        ["gallery-dl", "--dest", dest_dir, "--no-mtime", url],
+        check=True,
+        timeout=90,
+    )
+    return sorted([f for f in glob.glob(f"{dest_dir}/**/*", recursive=True) if os.path.isfile(f)])
+
+
 @app.get("/")
 def health_check():
-    return {"status": "online", "service": "MediaVault API"}
+    return {"status": "online", "service": "Grabit API"}
 
 
 @app.post("/api/inspect")
@@ -187,22 +184,63 @@ def inspect_media(req: MediaRequest):
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
+            entries = info.get("entries") if "entries" in info else None
+            if entries:
+                first = entries[0]
+                video_options, audio_options = extract_quality_options(first)
+                return {
+                    "platform": platform,
+                    "media_type": "mixed",
+                    "has_video": True,
+                    "title": info.get("title") or first.get("title") or f"{platform} Post",
+                    "thumbnail": first.get("thumbnail"),
+                    "duration": None,
+                    "items": [],
+                    "video_options": video_options,
+                    "audio_options": audio_options,
+                }
 
             video_options, audio_options = extract_quality_options(info)
             return {
                 "platform": platform,
-                "title": info.get("title") or f"{platform} Media",
+                "media_type": "video",
+                "has_video": True,
+                "title": info.get("title") or f"{platform} Video",
                 "thumbnail": info.get("thumbnail"),
                 "duration": format_duration(info.get("duration")),
-                "is_telegram": False,
                 "items": [],
                 "video_options": video_options,
                 "audio_options": audio_options,
             }
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not inspect link: {str(e)}")
+    except Exception as ydl_err:
+        if platform == "YouTube":
+            raise HTTPException(
+                status_code=400,
+                detail="YouTube temporarily restricted this server request. Try another platform or retry later.",
+            )
+        # Fallback for image / carousel posts (Pinterest, Instagram photos, X images)
+        temp_dir = tempfile.mkdtemp(prefix="grabit_inspect_")
+        try:
+            files = run_gallery_dl(url, temp_dir)
+            if not files:
+                raise HTTPException(status_code=404, detail="No downloadable media found at this link.")
+            video_exts = (".mp4", ".mov", ".webm", ".mkv")
+            has_video = any(f.lower().endswith(video_exts) for f in files)
+            return {
+                "platform": platform,
+                "media_type": "mixed" if len(files) > 1 else ("video" if has_video else "image"),
+                "has_video": has_video,
+                "title": f"{platform} Media ({len(files)} item{'s' if len(files) > 1 else ''})",
+                "thumbnail": None,
+                "duration": None,
+                "items": [],
+                "video_options": [],
+                "audio_options": [{"value": "mp3-320", "label": "Audio MP3 • High (320 kbps)"}] if has_video else [],
+            }
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Could not process link: {str(ydl_err)}")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.post("/api/download")
@@ -212,85 +250,83 @@ def download_media(req: MediaRequest, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=400, detail="Please provide a valid URL.")
 
     platform = detect_platform(url)
-    temp_dir = tempfile.mkdtemp(prefix="mediavault_")
+    temp_dir = tempfile.mkdtemp(prefix="grabit_")
     background_tasks.add_task(shutil.rmtree, temp_dir, True)
 
-    try:
-        if req.format_type == "images":
-            subprocess.run(
-                ["gallery-dl", "--dest", temp_dir, "--no-mtime", url],
-                check=True,
-                timeout=90,
-            )
-            files = [f for f in glob.glob(f"{temp_dir}/**/*", recursive=True) if os.path.isfile(f)]
-            if not files:
-                raise HTTPException(status_code=404, detail="No images found for this link.")
-            if len(files) == 1:
-                return FileResponse(files[0], filename=os.path.basename(files[0]))
-            zip_base = os.path.join(temp_dir, "mediavault_photos")
-            zip_path = shutil.make_archive(zip_base, "zip", temp_dir)
-            return FileResponse(zip_path, filename="mediavault_photos.zip", media_type="application/zip")
+    quality = (req.quality or "best").lower()
+    wants_audio = req.format_type == "audio" or quality.startswith("mp3") or quality == "m4a"
+    out_tmpl = os.path.join(temp_dir, "%(title).80s_%(autonumber)s.%(ext)s")
 
-        quality = (req.quality or "best").lower()
-        out_tmpl = os.path.join(temp_dir, "%(title).80s.%(ext)s")
-
-        if req.format_type == "audio" or quality.startswith("mp3") or quality == "m4a":
-            if quality == "m4a":
-                base_opts = {
-                    "format": "bestaudio[ext=m4a]/bestaudio/best",
-                    "outtmpl": out_tmpl,
-                    "noplaylist": True,
-                    "quiet": True,
-                }
-            else:
-                bitrate = "128" if "128" in quality else "320"
-                base_opts = {
-                    "format": "bestaudio/best",
-                    "outtmpl": out_tmpl,
-                    "noplaylist": True,
-                    "quiet": True,
-                    "postprocessors": [{
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": bitrate,
-                    }],
-                }
-        else:
-            height_match = re.match(r"^(\d+)p$", quality)
-            if height_match:
-                max_h = int(height_match.group(1))
-                fmt_selector = (
-                    f"bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/"
-                    f"bestvideo[height<={max_h}]+bestaudio/"
-                    f"best[height<={max_h}]/best"
-                )
-            else:
-                fmt_selector = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-
+    if wants_audio:
+        if quality == "m4a":
             base_opts = {
-                "format": fmt_selector,
-                "merge_output_format": "mp4",
+                "format": "bestaudio[ext=m4a]/bestaudio/best",
                 "outtmpl": out_tmpl,
-                "noplaylist": True,
                 "quiet": True,
             }
+        else:
+            bitrate = "128" if "128" in quality else "320"
+            base_opts = {
+                "format": "bestaudio/best",
+                "outtmpl": out_tmpl,
+                "quiet": True,
+                "postprocessors": [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": bitrate,
+                }],
+            }
+    else:
+        height_match = re.match(r"^(\d+)p$", quality)
+        if height_match:
+            max_h = int(height_match.group(1))
+            fmt_selector = (
+                f"bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/"
+                f"bestvideo[height<={max_h}]+bestaudio/"
+                f"best[height<={max_h}]/best"
+            )
+        else:
+            fmt_selector = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
 
-        ydl_opts = apply_platform_opts(base_opts, platform)
+        base_opts = {
+            "format": fmt_selector,
+            "merge_output_format": "mp4",
+            "outtmpl": out_tmpl,
+            "quiet": True,
+        }
 
+    ydl_opts = apply_platform_opts(base_opts, platform)
+
+    try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
+    except Exception as ydl_err:
+        if platform == "YouTube" or wants_audio:
+            raise HTTPException(status_code=400, detail=f"Download error: {str(ydl_err)}")
 
-        files = [f for f in glob.glob(f"{temp_dir}/*") if os.path.isfile(f)]
-        if not files:
-            raise HTTPException(status_code=500, detail="Download failed to produce an output file.")
+    files = sorted([f for f in glob.glob(f"{temp_dir}/**/*", recursive=True) if os.path.isfile(f)])
 
-        target_file = files[0]
+    # If yt-dlp didn't extract anything (e.g. image post or mixed photo/video carousel), use gallery-dl
+    if not files and platform != "YouTube":
+        try:
+            files = run_gallery_dl(url, temp_dir)
+        except Exception as gal_err:
+            raise HTTPException(status_code=400, detail=f"Could not download media: {str(gal_err)}")
+
+    if not files:
+        raise HTTPException(status_code=404, detail="No downloadable files found for this link.")
+
+    if len(files) == 1:
         return FileResponse(
-            target_file,
-            filename=os.path.basename(target_file),
+            files[0],
+            filename=os.path.basename(files[0]),
             media_type="application/octet-stream",
         )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Download error: {str(e)}")
+
+    zip_base = os.path.join(temp_dir, "grabit_bundle")
+    zip_path = shutil.make_archive(zip_base, "zip", temp_dir)
+    return FileResponse(
+        zip_path,
+        filename="grabit_bundle.zip",
+        media_type="application/zip",
+    )
